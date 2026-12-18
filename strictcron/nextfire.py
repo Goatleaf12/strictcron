@@ -100,21 +100,22 @@ def next_fire(schedule, after, tz=None):
     after = _resolve_after(after)
     zone = _resolve_tz(tz)
 
-    try:
-        # Start one local day early: cheap insurance around midnight
-        # transitions; the strictly-after check filters the rest.
-        day = after.astimezone(zone).date() - _ONE_DAY
-    except OverflowError:
-        raise NoFireError(
-            "no fire time within the representable datetime range"
-        ) from None
+    # Compare instants in UTC, never wall clocks: aware datetimes that
+    # share a tzinfo compare by wall time in Python, which would treat
+    # the two passes through a fall-back hour as the same moment.
+    after_utc = after.astimezone(timezone.utc)
+    start_day = after.astimezone(zone).date()
 
     hours = sorted(sched.hours)
     minutes = sorted(sched.minutes)
-    for _ in range(SEARCH_HORIZON_DAYS):
+    # Start one local day early: cheap insurance around midnight
+    # transitions; the strictly-after check filters the rest.
+    for offset in range(-1, SEARCH_HORIZON_DAYS):
         try:
-            day += _ONE_DAY
+            day = start_day + timedelta(days=offset)
         except OverflowError:
+            if offset < 0:
+                continue  # reference is at date.min; start there instead
             break
         if not sched.day_matches(day):
             continue
@@ -123,7 +124,7 @@ def next_fire(schedule, after, tz=None):
                 candidate = datetime.combine(
                     day, time(hour, minute), tzinfo=zone
                 )  # fold=0: first occurrence of an ambiguous time
-                if candidate <= after:
+                if candidate.astimezone(timezone.utc) <= after_utc:
                     continue
                 if not _wall_time_exists(candidate, zone):
                     continue  # spring-forward gap: skip, never shift
@@ -178,4 +179,7 @@ def matches(schedule, moment, tz=None):
     candidate = datetime.combine(
         local.date(), time(local.hour, local.minute), tzinfo=zone
     )
-    return candidate == moment and _wall_time_exists(candidate, zone)
+    same_instant = candidate.astimezone(timezone.utc) == moment.astimezone(
+        timezone.utc
+    )
+    return same_instant and _wall_time_exists(candidate, zone)
