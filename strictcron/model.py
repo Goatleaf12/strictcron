@@ -1,6 +1,50 @@
-"""The parsed model: one frozenset of allowed values per field."""
+"""The parsed model: one frozenset of allowed values per field.
+
+The model validates itself at construction. ``CronSchedule`` is part
+of the public API, so a hand-built instance gets exactly the same
+guarantees as a parsed one: non-empty in-range integer sets, and the
+restricted flags consistent with the sets they describe. Without
+this, ``explain``/``next_fire`` could be crashed (or silently
+misled) by a model the parser would never have produced.
+"""
 
 from dataclasses import dataclass
+
+# field name -> (low, high). Day-of-week accepts 7 on input and folds
+# it to 0 (Sunday), mirroring the parser.
+_RANGES = {
+    "minutes": (0, 59),
+    "hours": (0, 23),
+    "days_of_month": (1, 31),
+    "months": (1, 12),
+    "days_of_week": (0, 7),
+}
+
+
+def _validated_set(name, values):
+    lo, hi = _RANGES[name]
+    if isinstance(values, (str, bytes)):
+        raise TypeError(f"{name} must be an iterable of integers, not a string")
+    try:
+        items = list(values)
+    except TypeError:
+        raise TypeError(
+            f"{name} must be an iterable of integers, "
+            f"got {type(values).__name__}"
+        ) from None
+    for value in items:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(
+                f"{name} values must be integers, got {value!r}"
+            )
+        if not lo <= value <= hi:
+            raise ValueError(f"{name} value {value} is out of range {lo}-{hi}")
+    result = frozenset(items)
+    if name == "days_of_week":
+        result = frozenset(0 if v == 7 else v for v in result)
+    if not result:
+        raise ValueError(f"{name} must not be empty")
+    return result
 
 
 @dataclass(frozen=True)
@@ -8,13 +52,19 @@ class CronSchedule:
     """A validated cron schedule.
 
     ``minutes``, ``hours``, ``days_of_month``, ``months`` and
-    ``days_of_week`` (0 = Sunday .. 6 = Saturday; 7 is normalised to 0 at
-    parse time) hold every value the field allows.
+    ``days_of_week`` (0 = Sunday .. 6 = Saturday; 7 is normalised to 0)
+    hold every value the field allows. Any iterable of integers is
+    accepted and normalised to a ``frozenset``; empty sets,
+    out-of-range values, and non-integers are rejected here, at
+    construction, rather than crashing a later consumer.
 
     ``dom_restricted`` / ``dow_restricted`` record whether the field text
     was something other than exactly ``*``. That distinction drives the
     POSIX day-of-month/day-of-week OR rule: ``1-31`` covers every day yet
-    still counts as restricted, exactly as in classic cron.
+    still counts as restricted, exactly as in classic cron. An
+    unrestricted flag therefore requires the full value set -- anything
+    else would be silently ignored by the day-matching rule, so it is
+    rejected instead.
     """
 
     minutes: frozenset
@@ -25,6 +75,29 @@ class CronSchedule:
     dom_restricted: bool
     dow_restricted: bool
     source: str = ""
+
+    def __post_init__(self):
+        for name in _RANGES:
+            object.__setattr__(
+                self, name, _validated_set(name, getattr(self, name))
+            )
+        for flag in ("dom_restricted", "dow_restricted"):
+            if not isinstance(getattr(self, flag), bool):
+                raise TypeError(f"{flag} must be a bool")
+        if not self.dom_restricted and self.days_of_month != frozenset(
+            range(1, 32)
+        ):
+            raise ValueError(
+                "dom_restricted=False requires the full day-of-month set "
+                "1-31; a partial set would be silently ignored"
+            )
+        if not self.dow_restricted and self.days_of_week != frozenset(range(7)):
+            raise ValueError(
+                "dow_restricted=False requires the full day-of-week set "
+                "0-6; a partial set would be silently ignored"
+            )
+        if not isinstance(self.source, str):
+            raise TypeError("source must be a string")
 
     def day_matches(self, day):
         """Whether a ``datetime.date`` satisfies month + DOM/DOW rules."""

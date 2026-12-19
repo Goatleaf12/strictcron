@@ -4,16 +4,22 @@
 
 Exit codes: 0 = ok, 1 = schedule never fires within the horizon,
 2 = invalid input. Bad input prints a positioned error, never a
-traceback.
+traceback. Every argument is validated before anything is printed,
+so a bad ``--tz``/``--after``/``--next`` cannot hide behind
+``--explain-only`` or a half-printed explanation. Fire times are
+streamed, so ``--next 100000 | head`` ends quietly instead of
+building a huge list or dying on a broken pipe.
 """
 
 import argparse
+import os
 import sys
 from datetime import datetime, timezone
+from itertools import islice
 
 from .errors import CronError, NoFireError
 from .explain import explain
-from .nextfire import next_n
+from .nextfire import _resolve_tz, iter_fires
 from .parser import parse
 
 
@@ -51,12 +57,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     try:
+        # Validate everything before printing anything.
+        if args.next < 0:
+            raise CronError(f"--next must not be negative, got {args.next}")
         schedule = parse(args.expression)
+        zone = _resolve_tz(args.tz)
+        after = _parse_after(args.after) if args.after else datetime.now(timezone.utc)
+        fires = iter_fires(schedule, after, tz=zone)
         print(explain(schedule))
         if args.explain_only:
             return 0
-        after = _parse_after(args.after) if args.after else datetime.now(timezone.utc)
-        for moment in next_n(schedule, after, args.next, tz=args.tz):
+        for moment in islice(fires, args.next):
             print(moment.isoformat())
         return 0
     except NoFireError as exc:
@@ -68,6 +79,14 @@ def main(argv=None):
         else:
             print(f"error: {exc}", file=sys.stderr)
         return 2
+    except BrokenPipeError:
+        # Downstream closed the pipe (e.g. `| head`): exit quietly.
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+        except OSError:
+            pass
+        return 0
 
 
 if __name__ == "__main__":

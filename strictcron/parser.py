@@ -143,9 +143,12 @@ def _parse_macro(stripped, lead, expression):
             expression=expression,
         )
     if len(parts) > 1:
+        # Point at the extra field itself. Searching for parts[1] from
+        # the start would match inside the macro name ("@daily daily").
+        extra = re.search(r"\S+", stripped[len(parts[0]):])
         raise CronError(
             "a macro cannot be combined with other fields",
-            position=lead + stripped.index(parts[1]),
+            position=lead + len(parts[0]) + extra.start(),
             expression=expression,
         )
     schedule = parse(MACROS[name])
@@ -210,7 +213,7 @@ def _parse_element(element, offset, spec, expression):
                 position=step_pos,
                 expression=expression,
             )
-        if len(step_text) > 10:
+        if len(step_text.lstrip("0")) > 10:
             raise CronError(
                 f"step in {name} field is unreasonably large",
                 position=step_pos,
@@ -288,7 +291,7 @@ def _parse_value(token, offset, spec, expression):
                 expression=expression,
             )
     if token.isdigit() and token.isascii():
-        if len(token) > 10:
+        if len(token.lstrip("0")) > 10:
             raise CronError(
                 f"{name} value {token[:12]}... is out of range {lo}-{hi}",
                 position=offset,
