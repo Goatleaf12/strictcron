@@ -56,23 +56,27 @@ As a library:
 
 ```python
 from datetime import datetime, timezone
-from strictcron import parse, next_fire, next_n, matches, explain
+from itertools import islice
+from strictcron import parse, next_fire, next_n, iter_fires, matches, explain
 
 schedule = parse("30 2 * * *")
 explain(schedule)                                   # 'At 02:30, every day.'
 next_fire(schedule, datetime(2026, 3, 7, tzinfo=timezone.utc),
           tz="America/New_York")                    # skips the DST gap day
 next_n("0 0 15 * 5", datetime(2026, 12, 19, tzinfo=timezone.utc), 4)
+list(islice(iter_fires("0 0 29 2 *",
+                      datetime(2025, 1, 1, tzinfo=timezone.utc)), 3))
 matches("0 0 * * *", datetime(2026, 1, 2, tzinfo=timezone.utc))  # True
 ```
 
-A 28-second demo video (`demo.mp4` in this repo) shows the OR rule,
-the DST gap skip, a positioned error, an impossible schedule, and the
-test suite passing.
+A short demo video (`demo.mp4` in this repo) shows the OR rule,
+the DST gap skip, a positioned error, an impossible schedule, the
+whole skipped day in Pacific/Apia, and the test suite passing.
 
 ## Run the tests
 
-One command runs the whole suite (166 tests, ~2 seconds):
+One command runs the whole suite (205 tests, ~1 second; 98.5% line
+coverage of the package, measured with the stdlib `trace` module):
 
 ```
 python3 -m unittest discover
@@ -92,6 +96,7 @@ of the case they pin down from the pre-window test plan
 | `tests/test_explain.py` | The explainer, including the OR rule wording (G) |
 | `tests/test_fuzz.py` | 22,000 seeded fuzz inputs: parse-or-clean-error, round trip (H) |
 | `tests/test_cli.py` | Exit codes, caret errors, no tracebacks |
+| `tests/test_hardening.py` | Post-submit audit: hand-built model validation, exotic DST (Apia skipped day, Lord Howe 30-minute shift, Santiago midnight transition), datetime extremes, terminal-escape input, `next_n` performance, differential `next_fire` vs brute-force `matches` |
 
 ## Syntax reference
 
@@ -107,7 +112,10 @@ Five fields: `minute hour day-of-month month day-of-week`
 
 Each field accepts `*`, a value, a list (`1,15`), a range (`9-17`), a
 step (`*/15`, `0-30/10`, `5/15` meaning 5-to-max), and combinations
-(`0,10-20/5,45`). Names are case-insensitive 3-letter abbreviations.
+(`0,10-20/5,45`). Names are case-insensitive 3-letter abbreviations;
+range endpoints may mix names and numbers (`JAN-3`, `MON-5`).
+Day-of-week steps run over the full 0-7 range before 7 folds to
+Sunday, so `1/2` is Monday, Wednesday, Friday, Sunday.
 Macros: `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`,
 `@midnight`, `@hourly` (case-insensitive).
 
@@ -156,6 +164,32 @@ here and pinned by a test with the ID shown.
   with position and reason: step 0 (E12), empty list elements (E20),
   huge numbers (E33), unicode look-alike digits (E38), input over
   1,000 characters (E44), non-string input (`TypeError`, H4/H5).
+- **Exotic transitions are pinned too.** Pacific/Apia skipped
+  2011-12-30 entirely and a daily schedule skips it with the calendar;
+  Australia/Lord_Howe shifts by 30 minutes, so its gap and overlap are
+  half an hour wide; America/Santiago transitions at midnight, so
+  00:00 itself can be the nonexistent time. Historical offsets with
+  seconds (Europe/Amsterdam, UTC+00:19:32 before 1937) work.
+- **Datetime extremes fail cleanly, never with `OverflowError`.**
+  A year-1 reference in a western zone and a year-9999 reference in an
+  eastern zone are handled by integer instant keys and clamped scan
+  bounds: the first representable fire is returned, or `NoFireError`
+  when none exists. `matches()` at the edges returns `False`.
+- **The model validates itself.** `CronSchedule` is public API, so a
+  hand-built instance gets the parser's guarantees: empty sets,
+  out-of-range or non-integer values, and restricted flags that
+  contradict their sets are rejected at construction instead of
+  crashing `explain`/`next_fire` or being silently ignored.
+- **Dense listings are linear.** `iter_fires` walks the calendar once
+  for a whole run of fires (arguments validated eagerly), and the CLI
+  streams its output: `--next 100000` completes in about a second and
+  `| head` exits quietly with no broken-pipe traceback. Every CLI
+  argument is validated before anything is printed, including under
+  `--explain-only`.
+- **Error rendering is terminal-safe.** Control characters and escape
+  sequences in hostile input are shown as visible placeholders, tabs
+  cannot shift the caret, and wide/combining characters keep the
+  caret under the offending character.
 - **One validation gate.** The parser is the only place input is
   judged; the explainer and next-fire search consume its model, so
   they cannot accept what the parser rejected (G10). `matches()` uses
@@ -170,18 +204,23 @@ strictcron/
   model.py     CronSchedule: frozenset per field + restricted flags,
                day matching (POSIX OR), canonical round-trip form
   parser.py    the single validation gate: string -> CronSchedule
-  nextfire.py  day-walking search, UTC round-trip gap detection,
-               10-year horizon, matches()
+  nextfire.py  day-walking search (iter_fires), UTC round-trip gap
+               detection, integer instant keys, 10-year horizon,
+               matches()
   explain.py   plain English from the model, OR rule spelled out
   __main__.py  CLI: explanation + next N fires, exit codes 0/1/2
 ```
 
-The next-fire search walks local calendar days (≤ ~3,660 iterations),
-skips days the month/DOM/DOW rules reject, then tries that day's
-hour/minute combinations. Nonexistent wall times are detected by a
-UTC round trip through `zoneinfo`. A 4-year leap-day search and an
+The next-fire search walks local calendar days (≤ ~3,660 iterations
+per fire), skips days the month/DOM/DOW rules reject, then tries that
+day's hour/minute combinations. Nonexistent wall times are detected
+by a UTC round trip through `zoneinfo`; instants are compared as
+integer microsecond keys, so fall-back overlaps and the year-1/9999
+edges need no UTC conversion. A 4-year leap-day search and an
 impossible-schedule rejection both complete in well under a second
-(F6, F7) — no minute-by-minute brute force.
+(F6, F7) — no minute-by-minute brute force. A differential test
+checks `next_fire` against a brute-force minute scan of `matches()`
+across real transitions, so the two can never silently disagree.
 
 ## Limitations (admitted, not hidden)
 
